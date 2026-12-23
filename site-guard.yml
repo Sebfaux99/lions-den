@@ -1,0 +1,95 @@
+name: Site Guard
+
+# 1. On every push of index.html: check the JavaScript for errors before you trust the deploy
+# 2. Every morning: check the live site and Supabase are up, and open an Issue if not
+#    (GitHub emails you when an Issue is opened)
+
+on:
+  push:
+    paths:
+      - 'index.html'
+  schedule:
+    - cron: '17 7 * * *'   # 07:17 UTC daily
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  validate:
+    name: Check index.html for errors
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: JavaScript syntax check
+        run: |
+          python3 - <<'PY'
+          c = open('index.html', encoding='utf-8').read()
+          start = c.rfind('<script>') + 8
+          end = c.rfind('</script>')
+          open('/tmp/app.js', 'w', encoding='utf-8').write(c[start:end])
+          PY
+          node --check /tmp/app.js
+          echo "JavaScript syntax OK"
+
+      - name: HTML balance check
+        run: |
+          python3 - <<'PY'
+          import sys
+          c = open('index.html', encoding='utf-8').read()
+          opens, closes = c.count('<div'), c.count('</div>')
+          ticks = c.count('`')
+          print(f'divs {opens}/{closes}, backticks {ticks}')
+          if opens != closes:
+              print('FAIL: unbalanced div tags'); sys.exit(1)
+          if ticks % 2 != 0:
+              print('FAIL: odd number of backticks'); sys.exit(1)
+          PY
+
+  health:
+    name: Live site health check
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check site and Supabase
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SITE_URL: https://sebfaux99.github.io/lions-den
+          SUPABASE_URL: https://kemmhmpapujyrzcjvcrt.supabase.co
+          SUPABASE_ANON: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImtlbW1obXBhcHVqeXJ6Y2p2Y3J0Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODMzMzAyODcsImV4cCI6MjA5ODkwNjI4N30.SuWHWVsYwGlcSuFU5vawNbSFmYOVyu3hvza5RkKR6AQ
+        run: |
+          problems=""
+
+          site_code=$(curl -s -o /tmp/site.html -w "%{http_code}" "$SITE_URL")
+          if [ "$site_code" != "200" ]; then
+            problems="$problems\n- Site returned HTTP $site_code"
+          elif ! grep -q "Lions Den" /tmp/site.html; then
+            problems="$problems\n- Site loaded but the expected content is missing"
+          fi
+
+          auth_code=$(curl -s -o /dev/null -w "%{http_code}" "$SUPABASE_URL/auth/v1/health" -H "apikey: $SUPABASE_ANON")
+          if [ "$auth_code" != "200" ]; then
+            problems="$problems\n- Supabase auth returned HTTP $auth_code (project may be paused, login will fail)"
+          fi
+
+          if [ -z "$problems" ]; then
+            echo "All checks passed"
+            exit 0
+          fi
+
+          echo -e "Problems found:$problems"
+          gh label create site-down --color B60205 --repo "$GITHUB_REPOSITORY" 2>/dev/null || true
+          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --label site-down --state open --json number --jq length)
+          if [ "$existing" = "0" ]; then
+            gh issue create --repo "$GITHUB_REPOSITORY" --label site-down \
+              --title "Lions Den health check failed" \
+              --body "$(echo -e "The daily check found:$problems\n\nRun: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID")"
+          fi
+          exit 1
